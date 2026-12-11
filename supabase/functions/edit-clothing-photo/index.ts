@@ -981,30 +981,25 @@ Deno.serve(async (req) => {
       });
     }
 
-    if (!isPremium) {
-      if (body.classifyOnly) {
+    // Several items picked from one outfit photo: rendered together, but one
+    // credit per item, like adding them one by one.
+    const multiItems = body.classifyOnly
+      ? []
+      : (Array.isArray(body.items) ? body.items : [])
+          .map(sanitizeDescription)
+          .filter((item): item is string => item !== null)
+          .slice(0, MAX_MULTI_ITEMS);
+    const creditCount = multiItems.length >= 2 ? multiItems.length : 1;
+    // Gives back `count` of the reserved credits, the lifetime free ones first.
+    let refundCredits: ((count: number) => Promise<void>) | null = null;
+
+    if (body.classifyOnly) {
+      if (!isPremium) {
         return new Response(
           JSON.stringify({ status: 'error', message: 'Abonnement requis', code: 'SUBSCRIPTION' }),
           { status: 403, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
         );
       }
-      // Reserved atomically before the Gemini call so parallel requests can't
-      // overspend the allowance; refunded below if no image comes back.
-      const { data: reserved, error: reserveError } = await adminClient.rpc('consume_free_credit', {
-        p_user_id: user.id,
-      });
-      if (reserveError || !reserved) {
-        if (reserveError) console.error('[edit-clothing-photo] consume_free_credit failed', reserveError);
-        return new Response(
-          JSON.stringify({ status: 'error', message: 'Crédits gratuits épuisés', code: 'FREE_LIMIT' }),
-          { status: 403, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
-        );
-      }
-      refundReservation = async () => {
-        const { error } = await adminClient.rpc('refund_free_credit', { p_user_id: user.id });
-        if (error) console.error('[edit-clothing-photo] refund_free_credit failed', error);
-      };
-    } else if (body.classifyOnly) {
       const { data: reserved, error: reserveError } = await adminClient.rpc('reserve_usage', {
         p_user_id: user.id,
         p_period_start: periodStart,
@@ -1025,49 +1020,59 @@ Deno.serve(async (req) => {
         );
       }
     } else {
-      // Reserved atomically before the Gemini call, like the free credits
-      // above, so parallel requests can't push past the monthly cap.
-      const { data: reserved, error: reserveError } = await adminClient.rpc('reserve_usage', {
+      // Reserved atomically before the Gemini call, all or nothing, so
+      // parallel requests can't overspend: premium spends the month's credits,
+      // then any lifetime free credits left; a free account only its free
+      // credits, within its item slots (see reserve_photo_credits).
+      const { data: reservation, error: reserveError } = await adminClient.rpc('reserve_photo_credits', {
         p_user_id: user.id,
         p_period_start: periodStart,
         p_limit: MONTHLY_PHOTO_LIMIT,
-        p_classify: false,
+        p_count: creditCount,
       });
       if (reserveError) {
-        console.error('[edit-clothing-photo] reserve_usage failed', reserveError);
+        console.error('[edit-clothing-photo] reserve_photo_credits failed', reserveError);
         return new Response(
           JSON.stringify({ status: 'error', message: 'Erreur serveur', code: 'SERVER' }),
           { status: 500, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
         );
       }
-      // Premium is 30 monthly credits plus whatever free credits are left, so
-      // once the month's 30 are spent, fall back to those.
-      const { data: reservedFree } = reserved
-        ? { data: false }
-        : await adminClient.rpc('consume_free_credit', { p_user_id: user.id });
-      if (reserved) {
-        refundReservation = async () => {
-          const { error } = await adminClient.rpc('release_usage', {
-            p_user_id: user.id,
-            p_period_start: periodStart,
-          });
-          if (error) console.error('[edit-clothing-photo] release_usage failed', error);
-        };
-      } else if (reservedFree) {
-        refundReservation = async () => {
-          const { error } = await adminClient.rpc('refund_free_credit', { p_user_id: user.id });
-          if (error) console.error('[edit-clothing-photo] refund_free_credit failed', error);
-        };
-      } else {
-        return new Response(
-          JSON.stringify({
-            status: 'error',
-            code: 'quota_exceeded',
-            message: `Limite de ${MONTHLY_PHOTO_LIMIT} photos par mois atteinte — réessaie le mois prochain.`,
-          }),
-          { status: 429, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
-        );
+      if (!reservation) {
+        return isPremium
+          ? new Response(
+              JSON.stringify({
+                status: 'error',
+                code: 'quota_exceeded',
+                message: creditCount > 1
+                  ? `Pas assez de crédits IA ce mois-ci pour ${creditCount} pièces.`
+                  : `Limite de ${MONTHLY_PHOTO_LIMIT} crédits IA par mois atteinte — réessaie le mois prochain.`,
+              }),
+              { status: 429, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
+            )
+          : new Response(
+              JSON.stringify({ status: 'error', message: 'Crédits gratuits épuisés', code: 'FREE_LIMIT' }),
+              { status: 403, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
+            );
       }
+      const held = {
+        monthly: Number((reservation as Record<string, unknown>).monthly) || 0,
+        free: Number((reservation as Record<string, unknown>).free) || 0,
+      };
+      refundCredits = async (count: number) => {
+        const free = Math.min(held.free, Math.max(count, 0));
+        const monthly = Math.min(held.monthly, Math.max(count, 0) - free);
+        if (free + monthly === 0) return;
+        held.free -= free;
+        held.monthly -= monthly;
+        const { error } = await adminClient.rpc('refund_photo_credits', {
+          p_user_id: user.id,
+          p_period_start: periodStart,
+          p_monthly: monthly,
+          p_free: free,
+        });
+        if (error) console.error('[edit-clothing-photo] refund_photo_credits failed', error);
+      };
+      refundReservation = () => refundCredits!(creditCount);
     }
 
     if (body.classifyOnly) {
@@ -1084,16 +1089,12 @@ Deno.serve(async (req) => {
     }
 
     const allowGreen = Boolean(body.backgroundKeys?.includes(GREEN_KEY.id));
-    const multiItems = (Array.isArray(body.items) ? body.items : [])
-      .map(sanitizeDescription)
-      .filter((item): item is string => item !== null)
-      .slice(0, MAX_MULTI_ITEMS);
 
     if (multiItems.length >= 2) {
       // One image for all the chosen items, square so a mix of tall (jeans)
-      // and wide (a cap) pieces all get room. Same credit as a single item,
-      // even when the model drew items touching (the client would lose them)
-      // and it takes another attempt; the attempt with the most items wins.
+      // and wide (a cap) pieces all get room. The model sometimes draws items
+      // touching (the client would lose them): then another attempt, within
+      // the image budget, and the attempt with the most items wins.
       const startedAt = Date.now();
       type MultiAttempt = { key: BackgroundKey; image: { mimeType: string; base64: string }; boxes: (number[] | null)[]; found: number };
       let best: MultiAttempt | null = null;
@@ -1142,6 +1143,8 @@ Deno.serve(async (req) => {
         });
       }
       refundReservation = null;
+      // Items the client will not be able to cut out are not charged.
+      if (best.found < multiItems.length) await refundCredits?.(multiItems.length - best.found);
 
       return new Response(
         JSON.stringify({ status: 'success', image: best.image, backgroundHex: best.key.hex, boxes: best.boxes, message: 'OK' }),
