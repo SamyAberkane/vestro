@@ -405,6 +405,160 @@ function buildClassifyOnlyPrompt(language: Language): string {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Multi-item photos: a photo of a whole outfit. Detect first (cheap text
+// call), let the user pick, then render every chosen item in ONE image call
+// laid out as a flat-lay on the chroma-key backdrop — the same image cost as a
+// single item — and locate each item with a second text call so the client
+// can cut them apart.
+
+const MAX_MULTI_ITEMS = 8;
+const MAX_ITEM_DESCRIPTION = 400;
+
+function detectionInstruction(language: Language): string {
+  return (
+    'You are looking at a photo for a digital wardrobe app. It may show a single clothing item or ' +
+    'accessory, a person wearing a whole outfit, or several items laid out. List every distinct ' +
+    'clothing item or accessory a user would want to add to their wardrobe from this photo. ' +
+    'Include an item only if it is clearly visible and identifiable — enough of it shows to tell its ' +
+    'type, color and main details. Skip anything mostly hidden, cut off so much its type is unclear, ' +
+    'or tiny and indistinct (a barely visible ring, a sock edge, a strap). Never list the same item ' +
+    'twice and never invent one. A matching pair or set (two shoes, earrings, gloves) is ONE item. ' +
+    'Only things worn or carried as fashion count: underwear, the person\'s skin, hair or tattoos, ' +
+    'and objects like a phone, book, notebook, drink or umbrella are never items. At most ' +
+    `${MAX_MULTI_ITEMS} items, keeping the most visible ones, ordered from head to toe.\n\n` +
+    'Output exactly one line of raw JSON — no markdown code fences, no commentary — in this shape: ' +
+    '{"usable": boolean, "issue": string | null, "items": [{"category": string, "color": string, ' +
+    '"name": string, "describe": string, "pinkOrPurple": boolean}]}.\n\n' +
+    `"category" must be exactly one of: ${CATEGORY_GUIDE_TEXT}. ${CATEGORY_DISAMBIGUATION_NOTES} ` +
+    'Category follows what the item is, not where it is worn: sunglasses pushed up on the head are ' +
+    'still "Lunettes".\n\n' +
+    `"color" must be exactly one of: ${VestroPaletteLabels.join(', ')} — the closest match to the ` +
+    "item's own dominant color.\n\n" +
+    `"name" is a short, natural, specific product name in ${METADATA_NAME_LANGUAGE[language]} ` +
+    `(2-5 words), e.g. ${METADATA_NAME_EXAMPLE[language]}. Put a brand first only when a logo, ` +
+    'wordmark or maker\'s mark on the item makes it certain; never guess a brand from style alone. ' +
+    'Never a single generic word, never just the category label.\n\n' +
+    '"describe" is a precise English description for an artist who will redraw this exact item ' +
+    'without seeing anything else: item type and cut, its colors and where each sits, pattern, ' +
+    'material, and any logo, print or text with its position. One or two sentences.\n\n' +
+    '"pinkOrPurple" is true when any noticeable part of the item is pink, fuchsia, magenta, purple, ' +
+    'violet, plum, burgundy-purple or lilac, false otherwise.\n\n' +
+    '"usable" is false only when no clothing item or accessory can be identified at all (issue ' +
+    '"no_item_detected") or the photo is too dark or blurry to make anything out (issue ' +
+    '"too_dark_or_blurry"); otherwise true with issue null. Several items is never a problem.'
+  );
+}
+
+function multiRedrawInstruction(items: string[]): (key: BackgroundKey) => string {
+  const list = items.map((item, index) => `${index + 1}. ${item}`).join('\n');
+  return (key) =>
+    `Render exactly these ${items.length} items from the photo — nothing else, never an extra ` +
+    `piece:\n${list}\n` +
+    'Render each one from scratch as a separate real, professionally-shot e-commerce product ' +
+    'photograph: the plain, generic, front-facing catalog silhouette of that item type, laid flat, ' +
+    'with the true colors, pattern, fabric texture and any logo, print or text described above and ' +
+    'visible in the photo, keeping any deliberate design detail (asymmetric cut, distressing, ' +
+    'patches). Ignore everything else in the photo — the person, the body, the pose, other ' +
+    'clothes, hands, the background: never let any of it carve a notch, gap or hole into an item. ' +
+    'A pair (shoes, earrings, gloves) is a single item shown as its two pieces side by side, close ' +
+    'together. No person, no hanger, no mannequin, no packaging, no tags.\n' +
+    `Lay the ${items.length} items out as a flat-lay that fills the whole frame: every item ` +
+    'complete and uncropped, and each one as large as possible — together the items should cover ' +
+    'most of the image; small pieces (jewelry, a watch, glasses) are shown enlarged and close up so ' +
+    'their thin parts (chains, bands, frames) are drawn thick and clearly — while keeping a clear ' +
+    'gap of background between any two items: items ' +
+    'never touch, overlap or cast shadows on each other. Every item is fully opaque with a crisp, ' +
+    'hard edge — even sheer or lacy fabric is rendered opaque with a sheer look through shading — ' +
+    'and the background color never appears inside an item\'s outline (no gap between a sleeve and ' +
+    'the body or between trouser legs). White or pale items get real, slightly shaded off-white ' +
+    'tones. Never draw any outline, contour, white border, rim or glow around an item.\n' +
+    `The background is a completely flat, solid fill of bright chroma-key ${key.label}, hex ` +
+    `${key.hex}, RGB(${key.rgb.join(',')}): no gradient, no vignette, no shadow, no texture, no ` +
+    'light falloff. Photographic realism only — never a drawing, illustration, sketch or cartoon.';
+}
+
+function boxInstruction(items: string[]): string {
+  const list = items.map((item, index) => `${index + 1}. ${item}`).join('\n');
+  return (
+    'This image is a flat-lay of separate items on a flat chroma-key background. It is meant to ' +
+    `contain exactly these items:\n${list}\n` +
+    'Output exactly one line of raw JSON — no code fences — an array with one entry per listed ' +
+    'item, in the same order: {"index": number, "box_2d": [ymin, xmin, ymax, xmax]} with ' +
+    'coordinates normalized to 0-1000, the box tightly enclosing the whole item (both pieces for a ' +
+    'pair). If an item is not in the image, use "box_2d": null.'
+  );
+}
+
+/** Prepended to the single-item prompts when the user picked one item out of a multi-item photo. */
+function focusPrefix(focus: string): string {
+  return (
+    'The photo may show several clothing items or accessories. Only this one matters: ' +
+    `"${focus}". Treat every other item in the photo as irrelevant background noise. `
+  );
+}
+
+function sanitizeDescription(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(/\s+/g, ' ').trim().slice(0, MAX_ITEM_DESCRIPTION);
+  return text.length > 0 ? text : null;
+}
+
+function extractJson(text: string | undefined): unknown {
+  if (!text) return null;
+  const cleaned = text.replace(/```(?:json)?/g, '').trim();
+  const start = cleaned.search(/[[{]/);
+  if (start < 0) return null;
+  const open = cleaned[start];
+  const end = cleaned.lastIndexOf(open === '{' ? '}' : ']');
+  if (end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+type DetectedItem = { category: string; color: string | null; name: string; describe: string; pinkOrPurple: boolean };
+
+function normalizeDetection(raw: unknown): { usable: boolean; issue: string | null; items: DetectedItem[] } {
+  const object = (raw ?? {}) as Record<string, unknown>;
+  const items: DetectedItem[] = [];
+  for (const entry of Array.isArray(object.items) ? object.items : []) {
+    const item = (entry ?? {}) as Record<string, unknown>;
+    const describe = sanitizeDescription(item.describe);
+    const name = sanitizeDescription(item.name)?.slice(0, 80);
+    if (!describe || !name) continue;
+    const category =
+      VestroCategories.find((c) => c.toLowerCase() === String(item.category ?? '').toLowerCase()) ?? 'Accessoires';
+    const color = VestroPaletteLabels.find((c) => c.toLowerCase() === String(item.color ?? '').toLowerCase()) ?? null;
+    items.push({ category, color, name, describe, pinkOrPurple: item.pinkOrPurple === true });
+    if (items.length >= MAX_MULTI_ITEMS) break;
+  }
+  const usable = items.length > 0 && object.usable !== false;
+  const issue = usable ? null : typeof object.issue === 'string' ? object.issue : 'no_item_detected';
+  return { usable, issue, items };
+}
+
+function normalizeBoxes(raw: unknown, count: number): (number[] | null)[] {
+  const boxes: (number[] | null)[] = Array.from({ length: count }, () => null);
+  if (!Array.isArray(raw)) return boxes;
+  raw.forEach((entry, position) => {
+    const box = (entry ?? {}) as Record<string, unknown>;
+    const coords = box.box_2d;
+    if (!Array.isArray(coords) || coords.length !== 4 || !coords.every((v) => typeof v === 'number')) return;
+    // The model numbers the list from 1 or from 0; fall back to array order.
+    let index = typeof box.index === 'number' ? box.index : position;
+    if (raw.length === count && (raw as any[]).every((e) => typeof e?.index === 'number')) {
+      const min = Math.min(...(raw as any[]).map((e) => e.index));
+      index = (box.index as number) - min;
+    }
+    if (index < 0 || index >= count || boxes[index]) index = position;
+    if (index < count) boxes[index] = (coords as number[]).map((v) => Math.max(0, Math.min(1000, v)));
+  });
+  return boxes;
+}
+
 type RequestBody = {
   language?: string;
   mimeType: string;
@@ -416,6 +570,15 @@ type RequestBody = {
   // per-garment keys existed don't send it and only understand magenta, so
   // they must never be handed a green-backed image.
   backgroundKeys?: string[];
+  // Multi-item flow (Swift app from 2.3): `detect` lists every item in the
+  // photo (text only, no credit); `items` renders the chosen ones together
+  // on one backdrop for 1 credit; `focus` renders just one of them through
+  // the normal single-item path. Older builds send none of these.
+  detect?: boolean;
+  items?: string[];
+  focus?: string;
+  // Detection saw pink/purple pieces: render on green first (see redrawWithBestKey).
+  preferGreen?: boolean;
 };
 
 function currentPeriodStart(): string {
@@ -445,7 +608,8 @@ async function callGemini(
   mimeType: string,
   base64: string,
   prompt: string,
-  modalities: ('TEXT' | 'IMAGE')[]
+  modalities: ('TEXT' | 'IMAGE')[],
+  imageConfig?: Record<string, string>
 ) {
   const wantsImage = modalities.includes('IMAGE');
   const wantsText = modalities.includes('TEXT');
@@ -469,6 +633,7 @@ async function callGemini(
             // run — the redraw itself still has enough freedom to reinterpret
             // the garment as a flat product shot.
             temperature: 0.3,
+            ...(imageConfig ? { imageConfig } : {}),
           },
         }),
         signal: controller.signal,
@@ -560,25 +725,40 @@ async function callGemini(
 // The green retry is skipped when the first redraw was already slow, so the
 // whole request stays inside the client's timeout; a slow magenta result
 // still beats a timeout.
-async function redrawWithBestKey(mimeType: string, base64: string, allowGreen: boolean) {
+async function redrawWithBestKey(
+  mimeType: string,
+  base64: string,
+  allowGreen: boolean,
+  instructionFor: (key: BackgroundKey) => string = redrawInstruction,
+  imageConfig?: Record<string, string>,
+  startOnGreen = false
+) {
   const startedAt = Date.now();
-  let key = MAGENTA_KEY;
-  let imageResult = await callGemini(mimeType, base64, redrawInstruction(key), ['IMAGE']);
+  // Starting on green is only a hint (the photo has pink/purple pieces); the
+  // collision check below still switches back if green turns out worse.
+  const firstKey = startOnGreen && allowGreen ? GREEN_KEY : MAGENTA_KEY;
+  const otherKey = firstKey === GREEN_KEY ? MAGENTA_KEY : GREEN_KEY;
+  let key = firstKey;
+  let imageResult = await callGemini(mimeType, base64, instructionFor(key), ['IMAGE'], imageConfig);
   let magentaCollision: number | null = null;
   let greenCollision: number | null = null;
 
   if (imageResult.status === 'success' && imageResult.image && allowGreen) {
     try {
-      magentaCollision = measureKeyCollision(imageResult.image, MAGENTA_KEY);
+      const firstCollision = measureKeyCollision(imageResult.image, firstKey);
+      if (firstKey === GREEN_KEY) greenCollision = firstCollision;
+      else magentaCollision = firstCollision;
       const elapsed = Date.now() - startedAt;
-      if (magentaCollision > KEY_COLLISION_MAX_SHARE && elapsed < GREEN_RETRY_BUDGET_MS) {
-        console.log(`[edit-clothing-photo] garment collides with magenta (${magentaCollision}), redrawing on green`);
-        const greenResult = await callGemini(mimeType, base64, redrawInstruction(GREEN_KEY), ['IMAGE']);
-        if (greenResult.status === 'success' && greenResult.image) {
-          greenCollision = measureKeyCollision(greenResult.image, GREEN_KEY);
-          if (greenCollision < magentaCollision) {
-            key = GREEN_KEY;
-            imageResult = greenResult;
+      if (firstCollision > KEY_COLLISION_MAX_SHARE && elapsed < GREEN_RETRY_BUDGET_MS) {
+        console.log(`[edit-clothing-photo] garment collides with ${firstKey.id} (${firstCollision}), redrawing on ${otherKey.id}`);
+        const otherResult = await callGemini(mimeType, base64, instructionFor(otherKey), ['IMAGE'], imageConfig);
+        if (otherResult.status === 'success' && otherResult.image) {
+          const otherCollision = measureKeyCollision(otherResult.image, otherKey);
+          if (otherKey === GREEN_KEY) greenCollision = otherCollision;
+          else magentaCollision = otherCollision;
+          if (otherCollision < firstCollision) {
+            key = otherKey;
+            imageResult = otherResult;
           }
         }
       }
@@ -647,6 +827,49 @@ Deno.serve(async (req) => {
 
     const adminClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
     const periodStart = currentPeriodStart();
+    const language = parseLanguage(body.language ?? 'fr');
+
+    if (body.detect) {
+      // Free to the user (no photo credit), but only for someone who could
+      // still render afterwards, and capped like classifyOnly calls.
+      if (!isPremium) {
+        const [{ data: credits }, { count }] = await Promise.all([
+          adminClient.from('free_photo_credits').select('used').eq('user_id', user.id).maybeSingle(),
+          adminClient.from('clothing_items').select('id', { count: 'exact', head: true }).eq('user_id', user.id),
+        ]);
+        if ((credits?.used ?? 0) >= 3 || (count ?? 0) >= 3) {
+          return new Response(
+            JSON.stringify({ status: 'error', message: 'Crédits gratuits épuisés', code: 'FREE_LIMIT' }),
+            { status: 403, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+      const { data: reserved, error: reserveError } = await adminClient.rpc('reserve_usage', {
+        p_user_id: user.id,
+        p_period_start: periodStart,
+        p_limit: MONTHLY_CLASSIFY_LIMIT,
+        p_classify: true,
+      });
+      if (reserveError || !reserved) {
+        if (reserveError) console.error('[edit-clothing-photo] reserve_usage (detect) failed', reserveError);
+        return new Response(
+          JSON.stringify({ status: 'error', code: 'quota_exceeded', message: 'Limite mensuelle atteinte.' }),
+          { status: 429, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
+        );
+      }
+      const detection = await callGemini(body.mimeType, body.base64, detectionInstruction(language), ['TEXT']);
+      if (detection.status !== 'success') {
+        return new Response(JSON.stringify(detection), {
+          status: 502,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      }
+      const result = normalizeDetection(extractJson(detection.text));
+      return new Response(JSON.stringify({ status: 'success', ...result, message: 'OK' }), {
+        status: 200,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+      });
+    }
 
     if (!isPremium) {
       if (body.classifyOnly) {
@@ -750,6 +973,51 @@ Deno.serve(async (req) => {
       });
     }
 
+    const allowGreen = Boolean(body.backgroundKeys?.includes(GREEN_KEY.id));
+    const multiItems = (Array.isArray(body.items) ? body.items : [])
+      .map(sanitizeDescription)
+      .filter((item): item is string => item !== null)
+      .slice(0, MAX_MULTI_ITEMS);
+
+    if (multiItems.length >= 2) {
+      // One image for all the chosen items, square so a mix of tall (jeans)
+      // and wide (a cap) pieces all get room. Same credit as a single item.
+      const { key, imageResult } = await redrawWithBestKey(
+        body.mimeType,
+        body.base64,
+        allowGreen,
+        multiRedrawInstruction(multiItems),
+        { aspectRatio: '1:1' },
+        body.preferGreen === true
+      );
+      if (imageResult.status !== 'success' || !imageResult.image) {
+        await refundReservation?.();
+        return new Response(JSON.stringify(imageResult), {
+          status: 502,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      }
+      refundReservation = null;
+
+      // Locating the items is best-effort: the client also splits the image
+      // by its connected shapes and only uses these boxes to tell them apart.
+      const boxResult = await callGemini(
+        imageResult.image.mimeType,
+        imageResult.image.base64,
+        boxInstruction(multiItems),
+        ['TEXT']
+      );
+      const boxes = normalizeBoxes(boxResult.status === 'success' ? extractJson(boxResult.text) : null, multiItems.length);
+
+      return new Response(
+        JSON.stringify({ status: 'success', image: imageResult.image, backgroundHex: key.hex, boxes, message: 'OK' }),
+        { status: 200, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const focus = sanitizeDescription(body.focus);
+    const prefix = focus ? focusPrefix(focus) : '';
+
     // Redraw and classification are two separate calls, deliberately never
     // combined into one TEXT+IMAGE request — see callGemini's own comment
     // for why that combination was unreliable. The redraw is the one that
@@ -760,7 +1028,7 @@ Deno.serve(async (req) => {
     const classifyPromise = callGemini(
       body.mimeType,
       body.base64,
-      buildClassifyOnlyPrompt(parseLanguage(body.language ?? 'fr')),
+      prefix + buildClassifyOnlyPrompt(language),
       ['TEXT']
     );
 
@@ -779,7 +1047,10 @@ Deno.serve(async (req) => {
     const { key, imageResult } = await redrawWithBestKey(
       body.mimeType,
       body.base64,
-      Boolean(body.backgroundKeys?.includes(GREEN_KEY.id))
+      allowGreen,
+      focus ? (key) => prefix + redrawInstruction(key) : redrawInstruction,
+      undefined,
+      body.preferGreen === true
     );
 
     if (imageResult.status !== 'success' || !imageResult.image) {
