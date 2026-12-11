@@ -462,13 +462,17 @@ function multiRedrawInstruction(items: string[]): (key: BackgroundKey) => string
     'patches). Ignore everything else in the photo — the person, the body, the pose, other ' +
     'clothes, hands, the background: never let any of it carve a notch, gap or hole into an item. ' +
     'A pair (shoes, earrings, gloves) is a single item shown as its two pieces side by side, close ' +
-    'together. No person, no hanger, no mannequin, no packaging, no tags.\n' +
+    'together. Shoes are always shown from the side, in profile — the two shoes side by side, one ' +
+    'slightly behind the other — never from above and never from the front or back. No person, no ' +
+    'hanger, no mannequin, no packaging, no tags.\n' +
     `Lay the ${items.length} items out as a flat-lay that fills the whole frame: every item ` +
     'complete and uncropped, and each one as large as possible — together the items should cover ' +
     'most of the image; small pieces (jewelry, a watch, glasses) are shown enlarged and close up so ' +
     'their thin parts (chains, bands, frames) are drawn thick and clearly — while keeping a clear ' +
-    'gap of background between any two items: items ' +
-    'never touch, overlap or cast shadows on each other. Every item is fully opaque with a crisp, ' +
+    'gap of background between any two items: arrange them as a loose grid, each item alone in its ' +
+    'own area of the frame, so items never touch, overlap, layer or cast shadows on each other — a ' +
+    'jacket and the top worn under it are two separate items side by side, never one inside the ' +
+    'other. Every item is fully opaque with a crisp, ' +
     'hard edge — even sheer or lacy fabric is rendered opaque with a sheer look through shading — ' +
     'and the background color never appears inside an item\'s outline (no gap between a sleeve and ' +
     'the body or between trouser legs). White or pale items get real, slightly shaded off-white ' +
@@ -557,6 +561,104 @@ function normalizeBoxes(raw: unknown, count: number): (number[] | null)[] {
     if (index < count) boxes[index] = (coords as number[]).map((v) => Math.max(0, Math.min(1000, v)));
   });
   return boxes;
+}
+
+// The client cuts a multi render apart by connected shapes (MultiItemSplitter
+// in the Swift app): each opaque shape goes to the item box covering at least
+// half of it. Items the model drew touching merge into one shape that fits no
+// box and are lost, so the server runs the same split and redraws when an item
+// would come out missing. Constants mirror the client.
+const SPLIT_SOLID_ALPHA = 24;
+const SPLIT_MIN_OVERLAP = 0.5;
+const SPLIT_BOX_MARGIN = 15;
+const MULTI_MAX_ATTEMPTS = 3;
+// Start another attempt only while one more (redraw + boxes) still fits the
+// client's 90 s timeout.
+const MULTI_RETRY_BUDGET_MS = 45000;
+
+/** How many of the boxed items the client's split would actually find. */
+function countSeparatedItems(
+  image: { mimeType: string; base64: string },
+  key: BackgroundKey,
+  boxes: (number[] | null)[]
+): number {
+  const { rgba, width, height } = decodeToRgba(image);
+  const size = width * height;
+  const keyChannels = key.rgb.map((value) => value >= 128);
+  // Client alpha: 255 up to KEY_DOMINANCE_OPAQUE, fading to 0 at KEY_DOMINANCE_CLEAR.
+  const solid = new Uint8Array(size);
+  for (let i = 0; i < size; i++) {
+    let keyMin = 255;
+    let otherMax = 0;
+    for (let channel = 0; channel < 3; channel++) {
+      if (keyChannels[channel]) keyMin = Math.min(keyMin, rgba[i * 4 + channel]);
+      else otherMax = Math.max(otherMax, rgba[i * 4 + channel]);
+    }
+    const score = keyMin - otherMax;
+    const alpha = score <= KEY_DOMINANCE_OPAQUE
+      ? 255
+      : score >= KEY_DOMINANCE_CLEAR
+        ? 0
+        : Math.floor((255 * (KEY_DOMINANCE_CLEAR - score)) / (KEY_DOMINANCE_CLEAR - KEY_DOMINANCE_OPAQUE));
+    solid[i] = alpha > SPLIT_SOLID_ALPHA ? 1 : 0;
+  }
+
+  const pixelBoxes = boxes.map((box) => {
+    if (!box) return null;
+    const m = SPLIT_BOX_MARGIN;
+    const x0 = ((box[1] - m) / 1000) * width, x1 = ((box[3] + m) / 1000) * width;
+    const y0 = ((box[0] - m) / 1000) * height, y1 = ((box[2] + m) / 1000) * height;
+    return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : null;
+  });
+
+  const found = new Set<number>();
+  const labels = new Int32Array(size).fill(-1);
+  const queue = new Int32Array(size);
+  let shapeId = 0;
+  for (let start = 0; start < size; start++) {
+    if (labels[start] >= 0 || !solid[start]) continue;
+    let head = 0, tail = 0;
+    queue[tail++] = start;
+    labels[start] = shapeId;
+    let minX = width, minY = height, maxX = -1, maxY = -1;
+    while (head < tail) {
+      const i = queue[head++];
+      const x = i % width, y = (i - x) / width;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if ((dx === 0 && dy === 0) || nx < 0 || nx >= width) continue;
+          const n = ny * width + nx;
+          if (labels[n] < 0 && solid[n]) {
+            labels[n] = shapeId;
+            queue[tail++] = n;
+          }
+        }
+      }
+    }
+    shapeId++;
+
+    const rectW = maxX - minX + 1, rectH = maxY - minY + 1;
+    const rectArea = rectW * rectH;
+    let best = -1, bestScore = SPLIT_MIN_OVERLAP, bestBoxArea = Infinity;
+    pixelBoxes.forEach((box, b) => {
+      if (!box) return;
+      const iw = Math.min(minX + rectW, box.x1) - Math.max(minX, box.x0);
+      const ih = Math.min(minY + rectH, box.y1) - Math.max(minY, box.y0);
+      if (iw <= 0 || ih <= 0) return;
+      const score = (iw * ih) / rectArea;
+      const boxArea = (box.x1 - box.x0) * (box.y1 - box.y0);
+      if (score > bestScore + 0.001 || (Math.abs(score - bestScore) <= 0.001 && boxArea < bestBoxArea)) {
+        best = b; bestScore = score; bestBoxArea = boxArea;
+      }
+    });
+    if (best >= 0) found.add(best);
+  }
+  return found.size;
 }
 
 type RequestBody = {
@@ -981,36 +1083,57 @@ Deno.serve(async (req) => {
 
     if (multiItems.length >= 2) {
       // One image for all the chosen items, square so a mix of tall (jeans)
-      // and wide (a cap) pieces all get room. Same credit as a single item.
-      const { key, imageResult } = await redrawWithBestKey(
-        body.mimeType,
-        body.base64,
-        allowGreen,
-        multiRedrawInstruction(multiItems),
-        { aspectRatio: '1:1' },
-        body.preferGreen === true
-      );
-      if (imageResult.status !== 'success' || !imageResult.image) {
+      // and wide (a cap) pieces all get room. Same credit as a single item,
+      // even when the model drew items touching (the client would lose them)
+      // and it takes another attempt; the attempt with the most items wins.
+      const startedAt = Date.now();
+      type MultiAttempt = { key: BackgroundKey; image: { mimeType: string; base64: string }; boxes: (number[] | null)[]; found: number };
+      let best: MultiAttempt | null = null;
+      let lastFailure: unknown = null;
+      for (let attempt = 1; attempt <= MULTI_MAX_ATTEMPTS; attempt++) {
+        if (attempt > 1 && Date.now() - startedAt > MULTI_RETRY_BUDGET_MS) break;
+        const { key, imageResult } = await redrawWithBestKey(
+          body.mimeType,
+          body.base64,
+          allowGreen,
+          multiRedrawInstruction(multiItems),
+          { aspectRatio: '1:1' },
+          body.preferGreen === true
+        );
+        if (imageResult.status !== 'success' || !imageResult.image) {
+          lastFailure = imageResult;
+          continue;
+        }
+        // Locating the items is best-effort: the client also splits the image
+        // by its connected shapes and only uses these boxes to tell them apart.
+        const boxResult = await callGemini(
+          imageResult.image.mimeType,
+          imageResult.image.base64,
+          boxInstruction(multiItems),
+          ['TEXT']
+        );
+        const boxes = normalizeBoxes(boxResult.status === 'success' ? extractJson(boxResult.text) : null, multiItems.length);
+        let found = multiItems.length;
+        try {
+          found = countSeparatedItems(imageResult.image, key, boxes);
+        } catch (error) {
+          console.error('[edit-clothing-photo] separation check failed', error);
+        }
+        if (!best || found > best.found) best = { key, image: imageResult.image, boxes, found };
+        if (found >= multiItems.length) break;
+        console.log(`[edit-clothing-photo] multi attempt ${attempt}: ${found}/${multiItems.length} items separable, redrawing`);
+      }
+      if (!best) {
         await refundReservation?.();
-        return new Response(JSON.stringify(imageResult), {
+        return new Response(JSON.stringify(lastFailure), {
           status: 502,
           headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
         });
       }
       refundReservation = null;
 
-      // Locating the items is best-effort: the client also splits the image
-      // by its connected shapes and only uses these boxes to tell them apart.
-      const boxResult = await callGemini(
-        imageResult.image.mimeType,
-        imageResult.image.base64,
-        boxInstruction(multiItems),
-        ['TEXT']
-      );
-      const boxes = normalizeBoxes(boxResult.status === 'success' ? extractJson(boxResult.text) : null, multiItems.length);
-
       return new Response(
-        JSON.stringify({ status: 'success', image: imageResult.image, backgroundHex: key.hex, boxes, message: 'OK' }),
+        JSON.stringify({ status: 'success', image: best.image, backgroundHex: best.key.hex, boxes: best.boxes, message: 'OK' }),
         { status: 200, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } }
       );
     }
