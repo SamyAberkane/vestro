@@ -572,6 +572,10 @@ const SPLIT_SOLID_ALPHA = 24;
 const SPLIT_MIN_OVERLAP = 0.5;
 const SPLIT_BOX_MARGIN = 15;
 const MULTI_MAX_ATTEMPTS = 3;
+// Gemini images one multi render may cost in all (redraws and key switches
+// included): never more than drawing each item on its own would, with a floor
+// of 2 so a two-piece outfit still gets one second chance.
+const multiImageBudget = (itemCount: number) => Math.max(2, itemCount);
 // Start another attempt only while one more (redraw + boxes) still fits the
 // client's 90 s timeout.
 const MULTI_RETRY_BUDGET_MS = 45000;
@@ -833,7 +837,9 @@ async function redrawWithBestKey(
   allowGreen: boolean,
   instructionFor: (key: BackgroundKey) => string = redrawInstruction,
   imageConfig?: Record<string, string>,
-  startOnGreen = false
+  startOnGreen = false,
+  // False when the caller has no image left in its budget for the switch.
+  allowKeySwitch = true
 ) {
   const startedAt = Date.now();
   // Starting on green is only a hint (the photo has pink/purple pieces); the
@@ -844,8 +850,9 @@ async function redrawWithBestKey(
   let imageResult = await callGemini(mimeType, base64, instructionFor(key), ['IMAGE'], imageConfig);
   let magentaCollision: number | null = null;
   let greenCollision: number | null = null;
+  let imageCalls = 1;
 
-  if (imageResult.status === 'success' && imageResult.image && allowGreen) {
+  if (imageResult.status === 'success' && imageResult.image && allowGreen && allowKeySwitch) {
     try {
       const firstCollision = measureKeyCollision(imageResult.image, firstKey);
       if (firstKey === GREEN_KEY) greenCollision = firstCollision;
@@ -854,6 +861,7 @@ async function redrawWithBestKey(
       if (firstCollision > KEY_COLLISION_MAX_SHARE && elapsed < GREEN_RETRY_BUDGET_MS) {
         console.log(`[edit-clothing-photo] garment collides with ${firstKey.id} (${firstCollision}), redrawing on ${otherKey.id}`);
         const otherResult = await callGemini(mimeType, base64, instructionFor(otherKey), ['IMAGE'], imageConfig);
+        imageCalls++;
         if (otherResult.status === 'success' && otherResult.image) {
           const otherCollision = measureKeyCollision(otherResult.image, otherKey);
           if (otherKey === GREEN_KEY) greenCollision = otherCollision;
@@ -870,7 +878,7 @@ async function redrawWithBestKey(
     }
   }
 
-  return { key, imageResult, magentaCollision, greenCollision, ms: Date.now() - startedAt };
+  return { key, imageResult, magentaCollision, greenCollision, imageCalls, ms: Date.now() - startedAt };
 }
 
 Deno.serve(async (req) => {
@@ -1090,16 +1098,19 @@ Deno.serve(async (req) => {
       type MultiAttempt = { key: BackgroundKey; image: { mimeType: string; base64: string }; boxes: (number[] | null)[]; found: number };
       let best: MultiAttempt | null = null;
       let lastFailure: unknown = null;
-      for (let attempt = 1; attempt <= MULTI_MAX_ATTEMPTS; attempt++) {
+      let imagesLeft = multiImageBudget(multiItems.length);
+      for (let attempt = 1; attempt <= MULTI_MAX_ATTEMPTS && imagesLeft > 0; attempt++) {
         if (attempt > 1 && Date.now() - startedAt > MULTI_RETRY_BUDGET_MS) break;
-        const { key, imageResult } = await redrawWithBestKey(
+        const { key, imageResult, imageCalls } = await redrawWithBestKey(
           body.mimeType,
           body.base64,
           allowGreen,
           multiRedrawInstruction(multiItems),
           { aspectRatio: '1:1' },
-          body.preferGreen === true
+          body.preferGreen === true,
+          imagesLeft >= 2
         );
+        imagesLeft -= imageCalls;
         if (imageResult.status !== 'success' || !imageResult.image) {
           lastFailure = imageResult;
           continue;
